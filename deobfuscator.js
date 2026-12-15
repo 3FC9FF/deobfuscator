@@ -1857,5 +1857,5 @@ function extractWorkersAndRewrite(ast) {
 try {
     deobfuscate();
 } catch (e) {
-    console.error("致命的なエラーが発生しました:", e);
+    console.error(e);
 }
