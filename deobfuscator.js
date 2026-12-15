@@ -158,9 +158,243 @@ function removeUnusedDecoderBindings(ast) {
     return removed_count;
 }
 
+function defaultAtob(value) {
+    return Buffer.from(value, 'base64').toString('binary');
+}
+
+function findFunctionNodeByName(ast, name) {
+    let node = null;
+    traverse(ast, {
+        FunctionDeclaration(path) {
+            if (node) return;
+            if (path.node.id && path.node.id.name === name) {
+                node = path.node;
+                path.stop();
+            }
+        },
+        VariableDeclarator(path) {
+            if (node) return;
+            if (t.isIdentifier(path.node.id, { name }) && (t.isFunctionExpression(path.node.init) || t.isArrowFunctionExpression(path.node.init))) {
+                node = path.node.init;
+                path.stop();
+            }
+        }
+    });
+    return node;
+}
+
+function findFirstArrayNode(node) {
+    let array = null;
+    t.traverseFast(node, child => {
+        if (!array && t.isArrayExpression(child)) array = child;
+    });
+    return array;
+}
+
+function resolveFunctionBinding(bindingPath, depth = 0) {
+    if (!bindingPath || depth > 8) return null;
+    if (bindingPath.isFunctionDeclaration()) {
+        return { node: bindingPath.node, name: bindingPath.node.id ? bindingPath.node.id.name : null };
+    }
+    if (!bindingPath.isVariableDeclarator()) return null;
+    const id = bindingPath.node.id;
+    const init = bindingPath.node.init;
+    const name = t.isIdentifier(id) ? id.name : null;
+    if (!init) return null;
+    if (t.isFunctionExpression(init) || t.isArrowFunctionExpression(init)) return { node: init, name };
+    if (t.isIdentifier(init)) {
+        const binding = bindingPath.scope.getBinding(init.name);
+        return binding ? resolveFunctionBinding(binding.path, depth + 1) : null;
+    }
+    if (t.isMemberExpression(init) && init.computed && t.isNumericLiteral(init.property) && t.isIdentifier(init.object)) {
+        const array_binding = bindingPath.scope.getBinding(init.object.name);
+        if (!array_binding || !array_binding.path.isVariableDeclarator()) return null;
+        const array_init = array_binding.path.node.init;
+        if (!t.isArrayExpression(array_init)) return null;
+        const element = array_init.elements[init.property.value];
+        if (t.isFunctionExpression(element) || t.isArrowFunctionExpression(element)) return { node: element, name };
+    }
+    return null;
+}
+
+function resolveArrayAccessor(ast, source, fnNode, baseName) {
+    const param = fnNode.params && fnNode.params[0];
+    if (!t.isIdentifier(param)) return null;
+    const paramName = param.name;
+    let offset = null;
+    let providerName = null;
+    t.traverseFast(fnNode, node => {
+        if (!offset && t.isAssignmentExpression(node) && (node.operator === '-=' || node.operator === '+=') && t.isIdentifier(node.left, { name: paramName }) && t.isNumericLiteral(node.right)) {
+            offset = { sign: node.operator === '+=' ? '+' : '-', value: node.right.value };
+        }
+        if (!providerName && t.isMemberExpression(node) && node.computed && t.isIdentifier(node.property, { name: paramName }) && t.isCallExpression(node.object) && t.isIdentifier(node.object.callee) && node.object.arguments.length === 0) {
+            providerName = node.object.callee.name;
+        }
+    });
+    if (!offset || !providerName) return null;
+    const providerNode = findFunctionNodeByName(ast, providerName);
+    const arrayNode = providerNode && findFirstArrayNode(providerNode);
+    if (!arrayNode) return null;
+    let array;
+    try {
+        array = vm.runInNewContext('(' + source.slice(arrayNode.start, arrayNode.end) + ')', {}, { timeout: 3000 });
+    } catch (e) {
+        return null;
+    }
+    if (!Array.isArray(array)) return null;
+    const helper = index => array[offset.sign === '+' ? index + offset.value : index - offset.value];
+    const rotation = findArrayRotationCall(ast, providerName, baseName);
+    if (rotation) {
+        const context = vm.createContext({});
+        context[providerName] = () => array;
+        if (baseName) context[baseName] = helper;
+        try {
+            vm.runInContext('(' + source.slice(rotation.start, rotation.end) + ')', context, { timeout: 3000 });
+        } catch (e) {
+            return null;
+        }
+    }
+    return { helper, array, providerName, baseName, offset };
+}
+
+function collectOuterNames(fnNode, parentPath) {
+    const names = new Set();
+    traverseAtPath(fnNode, {
+        Identifier(path) {
+            if (!path.isReferencedIdentifier()) return;
+            const name = path.node.name;
+            if (names.has(name)) return;
+            const binding = path.scope.getBinding(name);
+            if (!binding) return;
+            let current = binding.path;
+            while (current && current.node !== fnNode) current = current.parentPath;
+            if (current && current.node === fnNode) return;
+            names.add(name);
+        }
+    }, parentPath);
+    return names;
+}
+
+function detectStringDecoders(ast) {
+    const decoders = [];
+    const seen = new Set();
+    const record = (name, fnNode, parentPath) => {
+        if (!name || seen.has(name)) return;
+        if (!fnNode.params || !t.isIdentifier(fnNode.params[0])) return;
+        const paramName = fnNode.params[0].name;
+        let has_atob = false;
+        let has_mix = false;
+        const pools = [];
+        traverseAtPath(fnNode, {
+            CallExpression(path) {
+                if (t.isIdentifier(path.node.callee, { name: 'atob' })) has_atob = true;
+            },
+            NumericLiteral(path) {
+                if (path.node.value === 1831565813) has_mix = true;
+            },
+            MemberExpression(path) {
+                if (!path.node.computed || !t.isIdentifier(path.node.object)) return;
+                if (!t.isIdentifier(path.node.property, { name: paramName })) return;
+                const binding = path.scope.getBinding(path.node.object.name);
+                if (!binding || !binding.path.isVariableDeclarator()) return;
+                const init = binding.path.node.init;
+                if (!t.isArrayExpression(init)) return;
+                if (pools.some(pool => pool.init === init)) return;
+                pools.push({ name: path.node.object.name, init });
+            }
+        }, parentPath);
+        if (!has_atob || !has_mix || !pools.length) return;
+        pools.sort((left, right) => right.init.elements.length - left.init.elements.length);
+        const pool = pools[0];
+        seen.add(name);
+        decoders.push({ name, node: fnNode, parentPath, poolName: pool.name, poolInit: pool.init });
+    };
+    traverse(ast, {
+        VariableDeclarator(path) {
+            const id = path.node.id;
+            const init = path.node.init;
+            if (!t.isIdentifier(id) || !init) return;
+            if (t.isFunctionExpression(init) || t.isArrowFunctionExpression(init)) {
+                record(id.name, init, path);
+            } else if (t.isConditionalExpression(init)) {
+                if (t.isFunctionExpression(init.consequent) || t.isArrowFunctionExpression(init.consequent)) record(id.name, init.consequent, path);
+                if (t.isFunctionExpression(init.alternate) || t.isArrowFunctionExpression(init.alternate)) record(id.name, init.alternate, path);
+            }
+        },
+        FunctionDeclaration(path) {
+            if (path.node.id) record(path.node.id.name, path.node, path);
+        },
+        AssignmentExpression(path) {
+            if (t.isIdentifier(path.node.left) && (t.isFunctionExpression(path.node.right) || t.isArrowFunctionExpression(path.node.right))) {
+                record(path.node.left.name, path.node.right, path);
+            }
+        }
+    });
+    return decoders;
+}
+
+function resolveStringDecoder(ast, source, decoder) {
+    const names = collectOuterNames(decoder.node, decoder.parentPath);
+    let helper = null;
+    for (const name of names) {
+        const binding = decoder.parentPath.scope.getBinding(name);
+        const resolved = resolveFunctionBinding(binding && binding.path);
+        if (!resolved) continue;
+        const accessor = resolveArrayAccessor(ast, source, resolved.node, resolved.name);
+        if (!accessor) continue;
+        helper = { aliasName: name, baseName: resolved.name, fn: accessor.helper };
+        break;
+    }
+    if (!helper) return null;
+    const context = vm.createContext({ atob: defaultAtob });
+    context[helper.aliasName] = helper.fn;
+    if (helper.baseName) context[helper.baseName] = helper.fn;
+    for (const name of names) {
+        if (name === decoder.poolName || name === helper.aliasName || name === helper.baseName) continue;
+        const binding = decoder.parentPath.scope.getBinding(name);
+        if (!binding || !binding.path.isVariableDeclarator()) continue;
+        const init = binding.path.node.init;
+        if (!t.isArrayExpression(init) && !t.isObjectExpression(init)) continue;
+        if (init.start == null || init.end == null) continue;
+        try {
+            context[name] = vm.runInContext('(' + source.slice(init.start, init.end) + ')', context, { timeout: 1000 });
+        } catch (_) {}
+    }
+    let pool;
+    try {
+        pool = vm.runInContext('(' + source.slice(decoder.poolInit.start, decoder.poolInit.end) + ')', context, { timeout: 3000 });
+        context[decoder.poolName] = pool;
+        const fn = vm.runInContext('(' + source.slice(decoder.node.start, decoder.node.end) + ')', context, { timeout: 3000 });
+        return { decoder: fn, helper: helper.fn, helperAlias: helper.aliasName, helperBase: helper.baseName };
+    } catch (e) {
+        return null;
+    }
+}
+
+function processStringDecoders(ast, source) {
+    for (const decoder of detectStringDecoders(ast)) {
+        try {
+            const resolved = resolveStringDecoder(ast, source, decoder);
+            if (!resolved) {
+                console.warn(` -> ${decoder.name} string decoder not resolved.`);
+                continue;
+            }
+            replaceDecoderCalls(ast, resolved.helperAlias, resolved.helper);
+            if (resolved.helperBase && resolved.helperBase !== resolved.helperAlias) {
+                replaceDecoderCalls(ast, resolved.helperBase, resolved.helper);
+            }
+            replaceDecoderCalls(ast, decoder.name, resolved.decoder);
+            console.log(` -> ${decoder.name} string decoder resolved.`);
+        } catch (e) {
+            console.warn(` -> ${decoder.name} string decoding skipped: ${e.message}`);
+        }
+    }
+}
+
 function deobfuscate() {
     const obfuscatedCode = fs.readFileSync('hsw.js', 'utf-8');
     const ast = parser.parse(obfuscatedCode, { sourceType: 'unambiguous' });
+    processStringDecoders(ast, obfuscatedCode);
     const pairs = detectDecoderArrayPairs(ast);
     const direct_pairs = detectDirectDecoderArrayPairs(ast);
     if (!pairs.length && !direct_pairs.length) {
@@ -220,6 +454,13 @@ function processDecoderPair(ast, arrayName, decoderName) {
 function processDirectDecoderPair(ast, source, pair) {
     const array_name = pair.arrayName;
     const decoder_name = pair.decoderName;
+    let remaining = 0;
+    traverse(ast, {
+        CallExpression(path) {
+            if (t.isIdentifier(path.node.callee, { name: decoder_name })) remaining++;
+        }
+    });
+    if (!remaining) return;
     console.log(`processing: array=${array_name}, decoder=${decoder_name}`);
     const array_declarator = findVariableDeclarator(ast, array_name);
     if (!array_declarator || !t.isArrayExpression(array_declarator.init)) {
@@ -1395,6 +1636,17 @@ function replaceDecoderCalls(ast, decoderName, decoderEmulator) {
         return null;
     };
 
+    const decodeArgument = (nodePath) => {
+        const num = evaluateNumeric(nodePath);
+        if (num == null) return null;
+        try {
+            const value = decoderEmulator(num);
+            return typeof value === 'string' ? value : null;
+        } catch (_) {
+            return null;
+        }
+    };
+
     const isValidIdentifier = (s) => typeof s === 'string' && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(s);
     const isSuspicious = (s) => false;
 
@@ -1426,13 +1678,9 @@ function replaceDecoderCalls(ast, decoderName, decoderEmulator) {
             }
             const argPath = path.get('arguments.0');
             if(!argPath || !argPath.node) return;
-            let value = null;
-            const num = evaluateNumeric(argPath);
-            if (num != null) {
-                value = decoderEmulator(num);
-            }
-            if (value !== null && value !== undefined) {
-                path.replaceWith(t.stringLiteral(String(value)));
+            const value = decodeArgument(argPath);
+            if (value !== null) {
+                path.replaceWith(t.stringLiteral(value));
                 replacedCount++;
             }
         },
@@ -1445,14 +1693,9 @@ function replaceDecoderCalls(ast, decoderName, decoderEmulator) {
             if (!t.isIdentifier(callee)) return;
             if (!isAliasOfDecoder(callee.name, path)) return;
             const argPath = path.get('property').get('arguments.0');
-            let value = null;
-            const num = evaluateNumeric(argPath);
-            if (num != null) {
-                value = decoderEmulator(num);
-            }
-            if (value !== null && value !== undefined) {
-                const object = member.object;
-                const strVal = String(value);
+            const value = decodeArgument(argPath);
+            if (value !== null) {
+                const strVal = value;
                     member.property = t.stringLiteral(strVal);
                     replacedCount++;
             }
@@ -1466,14 +1709,9 @@ function replaceDecoderCalls(ast, decoderName, decoderEmulator) {
             if (!t.isIdentifier(callee)) return;
             if (!isAliasOfDecoder(callee.name, path)) return;
             const argPath = path.get('key').get('arguments.0');
-            let value = null;
-            const num = evaluateNumeric(argPath);
-            if (num != null) {
-                value = decoderEmulator(num);
-            }
-            if (value !== null && value !== undefined) {
-                const strVal = String(value);
-                node.key = t.stringLiteral(strVal);
+            const value = decodeArgument(argPath);
+            if (value !== null) {
+                node.key = t.stringLiteral(value);
                 replacedCount++;
             }
         }
@@ -1619,5 +1857,5 @@ function extractWorkersAndRewrite(ast) {
 try {
     deobfuscate();
 } catch (e) {
-    console.error(e);
+    console.error("致命的なエラーが発生しました:", e);
 }
